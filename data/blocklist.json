@@ -1,0 +1,28 @@
+{
+  "generated_utc": "2026-11-24T11:13:16.661285+00:00",
+  "reference_project": "https://github.com/M-Abozaid/esp32-c3-adblock",
+  "profile": "default",
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+      "sha256": "c9145624bd3ce64d0ac203b39d6d40b6f729ecdecf75cade9e3113070be2bbef",
+      "download_bytes": 2505650,
+      "domains": 58117,
+      "skipped": 13
+    },
+    {
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
+      "sha256": "6aeb0ac4afdce0140fdf4737666ab10b5bc4b9dfdf00a376d07c19e5f08aacb3",
+      "download_bytes": 1855867,
+      "domains": 84901,
+      "skipped": 0
+    }
+  ],
+  "source_domains": 137062,
+  "hash_entries": 137062,
+  "hash_bits": 40,
+  "hash_collisions": 0,
+  "file_bytes": 685342,
+  "sha256": "7f7d4d59b67e3f2e01bb2457f55f0cab1ad8a8b70cbce6b790cd168bc2b572be",
+  "payload_crc32": "64fb6e88"
+}
