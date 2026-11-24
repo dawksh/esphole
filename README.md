@@ -46,7 +46,14 @@ Enter your **2.4 GHz** network's SSID and password locally. The tool waits for c
 .venv/bin/python tools/manage.py command status
 ```
 
-Set one test device's DNS server to that IP. For the whole LAN, reserve the board's IP in your router's DHCP settings and advertise it as the DNS server. A secondary public DNS server can bypass blocking. Device/browser encrypted DNS can also bypass it. This firmware provides DNS; it does not route traffic or change router settings.
+Use a **router-wide deployment** and leave clients on automatic DNS:
+
+1. Reserve the board's address in the router's DHCP reservation/static lease settings. The connected board is `ec:fa:bc:df:93:09`; its current address is `192.168.1.37`.
+2. In **LAN / DHCP Server**, set the DNS server distributed to clients (DHCP option 6) to `192.168.1.37`. Leave secondary DNS blank; if the router requires a value and accepts duplicates, use the same address. A public secondary can bypass blocking.
+3. Save and reconnect devices to Wi-Fi or renew their DHCP leases. Existing leases can retain the previous DNS addresses until renewal. A WAN/Internet DNS setting alone might not update the DNS addresses distributed by the LAN DHCP server.
+4. Verify `dig dakshk.xyz` without an explicit `@server`; the server should be the ESP and the result NXDOMAIN while that custom block is active. The built-in `ads.example.test` block is a stable alternative for testing.
+
+Some routers distribute their own LAN address as a DNS proxy instead. For that configuration, point the router's DNS forwarder at ESP-Hole and keep the ESP's upstream on an independent resolver such as `1.1.1.1`, to avoid a forwarding loop. DHCP-based deployment applies to clients accepting the router's DNS settings; manually configured DNS, VPN overrides, and encrypted DNS can bypass it. This firmware provides DNS; it does not route traffic or change router settings. Avoid persistent DNS overrides on individual computers for the normal deployment.
 
 Check actual DNS responses (replace `BOARD_IP`):
 
