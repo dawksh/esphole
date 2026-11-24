@@ -115,10 +115,33 @@ void testExplicitDisableAfterFault() {
   assertReply(1, 77, 0);
   assert(stats.answered == 1 && !pending[0].active);
 }
+
+void testUpstreamValidation() {
+  resetFirmware();
+  ask("allowed.example", 77);
+  assert(pending[0].active);
+  const IPAddress original = resolver;
+  for (const char* invalid : {"1..1.1", "1.1.1.", "1.1.1.0001", "1.1.1", "1.1.1.1junk",
+                             "::1", "0.1.1.1", "127.0.0.1", "224.0.0.1", "255.255.255.255",
+                             "192.168.1.37", ""}) {
+    Serial.output.clear();
+    runCommand((std::string("upstream ") + invalid).c_str());
+    assert(Serial.output.find("ERROR invalid upstream IPv4") != std::string::npos);
+    assert(resolver == original && pending[0].active && server.sent.empty());
+  }
+  Serial.output.clear();
+  runCommand("upstream 8.8.4.4");
+  assert(resolver == IPAddress(8,8,4,4) && !pending[0].active);
+  assertReply(0, 77, 2);
+  assert(Serial.output.find("OK upstream changed") != std::string::npos);
+  ask("allowed.example", 78);
+  assert(upstream.sent.back().ip == IPAddress(8,8,4,4));
+}
 } // namespace
 
 int main() {
   testHealthyRecheck(); testFaultDuringRecheck(false); testFaultDuringRecheck(true);
   testFaultBeforeAnswer(); testExplicitDisableAfterFault();
-  std::cout << "PASS: firmware pending fault handling, stale replies, allow/fault precedence and explicit flash bypass\n";
+  testUpstreamValidation();
+  std::cout << "PASS: firmware pending fault handling, stale replies, allow/fault precedence, explicit flash bypass and upstream validation\n";
 }

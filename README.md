@@ -143,6 +143,8 @@ Shell commands:
 | `forget-wifi` | Remove saved Wi-Fi credentials and disconnect; preserve IP settings |
 | `reboot` | Restart; custom blocks, exceptions, counters and upstream setting reset; bulk list remains |
 
+`upstream` requires four nonempty decimal octets, each one to three digits in the range 0–255. Loopback, multicast/reserved first octets, zero-network addresses and the ESP's own address are rejected. Invalid input leaves the current resolver and outstanding queries unchanged.
+
 Import a **small** domain list or hosts file (`0.0.0.0 domain` / `127.0.0.1 domain`):
 
 ```sh

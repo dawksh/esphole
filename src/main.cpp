@@ -470,11 +470,11 @@ void command(char* line) {
   } else if (!strcmp(line, "clear")) { blocks.clear(); Serial.println("OK cleared RAM blocklist"); }
   else if (!strcmp(line, "defaults")) { seed(); applyBlocksToPending(); Serial.println("OK defaults added"); }
   else if (!strncmp(line, "upstream ", 9)) {
-    IPAddress next;
-    if (!next.fromString(line + 9) || next[0] == 0 || next[0] == 127 || next[0] >= 224 ||
-        next == WiFi.localIP()) { Serial.println("ERROR invalid upstream IPv4"); return; }
+    uint32_t next;
+    if (!parseIpv4(line + 9, next) || !unicastIpv4(next) ||
+        ipAddress(next) == WiFi.localIP()) { Serial.println("ERROR invalid upstream IPv4"); return; }
     cancelPending();
-    resolver = next;
+    resolver = ipAddress(next);
     Serial.println("OK upstream changed (RAM only)");
   } else if (!strncmp(line, "wifi ", 5)) {
     char* password = strchr(line + 5, '\t');
