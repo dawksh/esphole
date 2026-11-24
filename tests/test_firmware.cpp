@@ -1,0 +1,124 @@
+// Compile the actual firmware so regressions cover commands and packet handling,
+// with host adapters for hardware rather than copies of production functions.
+#include "../src/main.cpp"
+#include <cassert>
+#include <iostream>
+
+namespace {
+const IPAddress client(192,168,1,35);
+
+void resetFirmware() {
+  blocks.clear(); allows.clear(); flashEnabled = true;
+  flashBlocks = decltype(flashBlocks){}; flashReader = FlashReader{};
+  server = WiFiUDP{}; upstream = WiFiUDP{}; stats = Counters{};
+  for (auto& p : pending) p = Pending{};
+  resolver = IPAddress(1,1,1,1); probeResult = ProbeResult{};
+  Serial.output.clear(); testMillis = 0; testRandom = 0;
+}
+
+void runCommand(const char* text) {
+  std::vector<char> line(text, text + std::strlen(text) + 1);
+  command(line.data());
+}
+
+std::shared_ptr<FileData> loadList() {
+  constexpr uint32_t count = 1025;
+  uint64_t base = domainHash("blocked.example") - 1;
+  auto data = std::make_shared<FileData>();
+  data->bytes.resize(kFlashHeaderBytes + count * kHashBytes);
+  auto* bytes = data->bytes.data();
+  std::memcpy(bytes, "ESPHBL1\0", 8);
+  writeLittle32(bytes + 8, 1); writeLittle32(bytes + 12, kHashBytes);
+  writeLittle32(bytes + 16, count); writeLittle32(bytes + 24, count);
+  for (uint32_t i = 0; i < count; ++i)
+    for (size_t j = 0; j < kHashBytes; ++j) bytes[32 + i * kHashBytes + j] = (base + i) >> (8 * j);
+  writeLittle32(bytes + 20, updateCrc32(0xffffffffu, bytes + 32, count * kHashBytes) ^ 0xffffffffu);
+  flashReader.file = File(data);
+  assert(flashBlocks.load(flashReader, data->bytes.size()));
+  return data;
+}
+
+void ask(const char* domain, uint16_t id) {
+  std::memset(packet, 0, sizeof(packet));
+  write16(packet, id); packet[2] = 1; write16(packet + 4, 1);
+  size_t end = 12;
+  for (const char* label = domain; label;) {
+    const char* dot = std::strchr(label, '.');
+    size_t length = dot ? size_t(dot - label) : std::strlen(label);
+    packet[end++] = length;
+    std::memcpy(packet + end, label, length); end += length;
+    label = dot ? dot + 1 : nullptr;
+  }
+  packet[end++] = 0;
+  write16(packet + end, 1); write16(packet + end + 2, 1); end += 4;
+  processClient(client, 53000, int(end), int(end));
+}
+
+void queueAnswer(size_t index = 0) {
+  auto bytes = upstream.sent.at(index).bytes;
+  bytes[2] = 0x81; bytes[3] = 0x80;
+  upstream.incoming.push_back({resolver, 53, std::move(bytes)});
+}
+
+void assertReply(size_t index, uint16_t id, uint8_t rcode) {
+  const auto& reply = server.sent.at(index);
+  assert(reply.ip == client && reply.port == 53000);
+  assert(read16(reply.bytes.data()) == id && (reply.bytes[3] & 15) == rcode);
+}
+
+void testHealthyRecheck() {
+  resetFirmware(); loadList(); runCommand("flash off");
+  ask("blocked.example", 77); queueAnswer();
+  assert(pending[0].active);
+  runCommand("flash on");
+  assert(!pending[0].active && server.sent.size() == 1);
+  assertReply(0, 77, 3);
+  handleUpstream();
+  assert(server.sent.size() == 1 && stats.answered == 0);
+}
+
+void testFaultDuringRecheck(bool allowFirst) {
+  resetFirmware(); auto data = loadList(); runCommand("flash off");
+  runCommand("allow allowed.example");
+  ask(allowFirst ? "allowed.example" : "blocked.example", 77);
+  ask(allowFirst ? "blocked.example" : "allowed.example", 78);
+  queueAnswer(); queueAnswer(1);
+  data->failed = true;
+  runCommand("flash on");
+  assert(flashBlocks.fault());
+  assert(server.sent.size() == 2);
+  assertReply(0, 77, 2); assertReply(1, 78, 2);
+  for (const auto& p : pending) assert(!p.active);
+  handleUpstream(); handleUpstream();
+  assert(server.sent.size() == 2 && stats.answered == 0);
+  assert(Serial.output.find("ERROR flash blocklist unreadable") != std::string::npos);
+}
+
+void testFaultBeforeAnswer() {
+  resetFirmware(); auto data = loadList();
+  runCommand("allow allowed.example");
+  ask("allowed.example", 77); queueAnswer();
+  data->failed = true;
+  ask("blocked.example", 78); // A different query discovers the backing-file fault.
+  assert(flashBlocks.fault()); assertReply(0, 78, 2);
+  handleUpstream();
+  assertReply(1, 77, 2);
+  assert(!pending[0].active && stats.answered == 0);
+  assert(upstream.incoming.empty());
+}
+
+void testExplicitDisableAfterFault() {
+  resetFirmware(); auto data = loadList(); data->failed = true;
+  ask("blocked.example", 76); assertReply(0, 76, 2);
+  runCommand("flash off");
+  ask("blocked.example", 77); queueAnswer(); handleUpstream();
+  assertReply(1, 77, 0);
+  assert(stats.answered == 1 && !pending[0].active);
+}
+} // namespace
+
+int main() {
+  testHealthyRecheck(); testFaultDuringRecheck(false); testFaultDuringRecheck(true);
+  testFaultBeforeAnswer(); testExplicitDisableAfterFault();
+  std::cout << "PASS: firmware pending fault handling, stale replies, allow/fault precedence and explicit flash bypass\n";
+}

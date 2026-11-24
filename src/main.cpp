@@ -195,7 +195,14 @@ void cancelPending() { for (auto& p : pending) if (p.active) fail(p, 2); }
 void applyBlocksToPending() {
   for (auto& p : pending) {
     Question q;
-    if (p.active && parseQuestion(p.query, p.length, q) && policyBlocked(q.name)) fail(p, 3);
+    if (p.active && parseQuestion(p.query, p.length, q)) {
+      bool blocked = policyBlocked(q.name);
+      if (flashEnabled && flashBlocks.fault()) {
+        cancelPending();
+        return;
+      }
+      if (blocked) fail(p, 3);
+    }
   }
 }
 void status() {
@@ -282,6 +289,9 @@ void handleClient() {
 }
 
 void handleUpstream() {
+  // A fault discovered by any lookup also invalidates outstanding decisions.
+  // Still drain replies below so failed queries cannot be revived by stale data.
+  if (flashEnabled && flashBlocks.fault()) cancelPending();
   int size = upstream.parsePacket();
   if (size <= 0) return;
   IPAddress ip = upstream.remoteIP();
@@ -435,7 +445,11 @@ void command(char* line) {
   } else if (!strcmp(line, "flash off")) { flashEnabled = false; Serial.println("OK flash blocking disabled until reboot"); }
   else if (!strcmp(line, "flash on")) {
     if (flashBlocks.fault()) Serial.println("ERROR flash list invalid; rebuild and upload filesystem");
-    else { flashEnabled = true; applyBlocksToPending(); Serial.println("OK flash blocking enabled"); }
+    else {
+      flashEnabled = true;
+      applyBlocksToPending();
+      Serial.println(flashBlocks.fault() ? "ERROR flash blocklist unreadable; DNS fails closed" : "OK flash blocking enabled");
+    }
   }
   else if (!strncmp(line, "check ", 6)) {
     char normalized[254];
