@@ -41,7 +41,8 @@ inline bool normalize(const char* input, char (&out)[254]) {
 }
 
 // Sorted offsets into a packed arena: deterministic RAM, exact matches, no hash collisions.
-class Blocklist {
+template <size_t MaxDomains, size_t DomainBytes>
+class DomainList {
  public:
   enum class Result { Added, Exists, Invalid, Full };
   Result add(const char* name) {
@@ -50,7 +51,7 @@ class Blocklist {
     size_t pos = lowerBound(domain);
     if (pos < count_ && strcmp(at(pos), domain) == 0) return Result::Exists;
     size_t bytes = strlen(domain) + 1;
-    if (count_ == kMaxDomains || used_ + bytes > kDomainBytes) return Result::Full;
+    if (count_ == MaxDomains || used_ + bytes > DomainBytes) return Result::Full;
     memmove(offsets_ + pos + 1, offsets_ + pos, (count_ - pos) * sizeof(offsets_[0]));
     offsets_[pos] = used_;
     memcpy(arena_ + used_, domain, bytes);
@@ -97,10 +98,12 @@ class Blocklist {
     }
     return lo;
   }
-  char arena_[kDomainBytes] = {};
-  uint16_t offsets_[kMaxDomains] = {};
+  char arena_[DomainBytes] = {};
+  uint16_t offsets_[MaxDomains] = {};
   size_t count_ = 0, used_ = 0;
 };
+using Blocklist = DomainList<kMaxDomains, kDomainBytes>;
+using Allowlist = DomainList<32, 2048>;
 
 struct Question {
   char name[254] = {};
