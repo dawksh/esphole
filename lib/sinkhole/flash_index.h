@@ -1,6 +1,7 @@
 #pragma once
 
 #include <core.h>
+#include <storage_codec.h>
 
 namespace sinkhole {
 constexpr uint32_t kFlashHeaderBytes = 32;
@@ -9,9 +10,6 @@ constexpr uint32_t kMaxFlashDomains = 600000;
 constexpr size_t kFlashIndexEntries = 512;
 constexpr size_t kFlashCacheEntries = 64;
 
-inline uint32_t little32(const uint8_t* p) {
-  return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-}
 inline uint64_t unpackHash(const uint8_t* p) {
   uint64_t hash = 0;
   for (size_t i = 0; i < kHashBytes; ++i) hash |= uint64_t(p[i]) << (i * 8);
@@ -21,13 +19,6 @@ inline uint64_t domainHash(const char* name) {
   uint64_t hash = UINT64_C(0xcbf29ce484222325);
   while (*name) { hash ^= uint8_t(*name++); hash *= UINT64_C(0x100000001b3); }
   return hash & UINT64_C(0xffffffffff);
-}
-inline uint32_t updateCrc32(uint32_t crc, const uint8_t* bytes, size_t length) {
-  while (length--) {
-    crc ^= *bytes++;
-    for (unsigned bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-  }
-  return crc;
 }
 
 // Reader exposes bool read(uint32_t offset, uint8_t* out, size_t length).
