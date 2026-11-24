@@ -11,7 +11,9 @@ extern "C" {
 #include <esp_system.h>
 #endif
 #include <WiFiUdp.h>
+#include <LittleFS.h>
 #include <core.h>
+#include <flash_index.h>
 
 using namespace sinkhole;
 namespace {
@@ -24,6 +26,37 @@ constexpr size_t kPending = 12;
 const char* const kSeeds[] = {"doubleclick.net", "googlesyndication.com", "googleadservices.com",
                             "google-analytics.com", "ads.example.test"};
 Blocklist blocks;
+Allowlist allows;
+struct FlashReader {
+  File file;
+  bool read(uint32_t offset, uint8_t* bytes, size_t length) {
+    return file && file.seek(offset, SeekSet) && file.read(bytes, length) == length;
+  }
+} flashReader;
+FlashBlocklist<FlashReader> flashBlocks;
+bool flashEnabled = true;
+uint32_t flashBytes = 0;
+
+void loadFlashBlocks() {
+#ifdef ESP8266
+  LittleFS.setConfig(LittleFSConfig(false)); // Upload a filesystem explicitly; never format on a failed mount.
+  bool mounted = LittleFS.begin();
+#else
+  bool mounted = LittleFS.begin(false);
+#endif
+  if (!mounted) { Serial.println("Flash blocklist filesystem missing; upload with PlatformIO uploadfs."); return; }
+  flashReader.file = LittleFS.open("/blocklist.bin", "r");
+  if (!flashReader.file) { Serial.println("Flash blocklist missing; RAM policy remains available."); return; }
+  flashBytes = flashReader.file.size();
+  bool loaded = flashBlocks.load(flashReader, flashBytes, []() { delay(0); });
+  Serial.printf("Flash blocklist %s: %u domains, %u bytes\n", loaded ? "ready" : "INVALID", flashBlocks.count(), flashBytes);
+}
+
+bool policyBlocked(const char* domain) {
+  if (allows.blocked(domain)) return false;
+  return blocks.blocked(domain) || (flashEnabled && flashBlocks.blocked(domain));
+}
+
 WiFiUDP server, upstream;
 #ifndef ESP8266
 Preferences prefs;
@@ -91,9 +124,17 @@ wl_status_t lastState = WL_IDLE_STATUS;
 char serialLine[384] = {};
 size_t serialUsed = 0;
 bool serialOverflow = false;
+struct ProbeResult { bool active = false, ready = false; uint8_t rcode = 0; uint16_t answers = 0; size_t bytes = 0; } probeResult;
 
 void seed() { for (const char* d : kSeeds) blocks.add(d); }
 void sendClient(IPAddress ip, uint16_t port, const uint8_t* data, size_t n) {
+  if (probeResult.active && port == 0 && ip == WiFi.localIP() && n >= 12) {
+    probeResult.ready = true;
+    probeResult.rcode = data[3] & 15;
+    probeResult.answers = read16(data + 6);
+    probeResult.bytes = n;
+    return;
+  }
   if (n && server.beginPacket(ip, port)) { server.write(data, n); server.endPacket(); }
 }
 void fail(Pending& p, uint8_t code) {
@@ -106,7 +147,7 @@ void cancelPending() { for (auto& p : pending) if (p.active) fail(p, 2); }
 void applyBlocksToPending() {
   for (auto& p : pending) {
     Question q;
-    if (p.active && parseQuestion(p.query, p.length, q) && blocks.blocked(q.name)) fail(p, 3);
+    if (p.active && parseQuestion(p.query, p.length, q) && policyBlocked(q.name)) fail(p, 3);
   }
 }
 void status() {
@@ -118,17 +159,12 @@ void status() {
   for (const auto& p : pending) active += p.active;
   Serial.printf("%u queries=%u blocked=%u forwarded=%u answered=%u timeouts=%u rejected=%u busy=%u\n",
     active, stats.queries, stats.blocked, stats.forwarded, stats.answered, stats.timeouts, stats.rejected, stats.busy);
+  Serial.printf("flash_status=%s flash_enabled=%u flash_domains=%u flash_capacity=%u flash_bytes=%u flash_reads=%u cache_hits=%u allow_domains=%u\n",
+    flashBlocks.stateName(), unsigned(flashEnabled), flashBlocks.count(), kMaxFlashDomains,
+    flashBytes, flashBlocks.reads(), flashBlocks.cacheHits(), unsigned(allows.count()));
 }
 
-void handleClient() {
-  int size = server.parsePacket();
-  if (size <= 0) return;
-  IPAddress ip = server.remoteIP();
-  uint16_t port = server.remotePort();
-  int n = server.read(packet, sizeof(packet));
-#ifndef ESP8266
-  server.flush();
-#endif
+void processClient(IPAddress ip, uint16_t port, int size, int n) {
   ++stats.queries;
   if (size > int(sizeof(packet)) || n != size || n < 12 || (packet[2] & 0x80)) {
     ++stats.rejected;
@@ -141,7 +177,12 @@ void handleClient() {
     sendClient(ip, port, reply, response(reply, packet, n, (packet[2] & 0x78) ? 4 : 1));
     return;
   }
-  if (blocks.blocked(q.name)) {
+  bool blocked = policyBlocked(q.name);
+  if (flashEnabled && flashBlocks.fault()) {
+    sendClient(ip, port, reply, response(reply, packet, n, 2));
+    return; // A broken index must not silently allow domains.
+  }
+  if (blocked) {
     ++stats.blocked;
     sendClient(ip, port, reply, response(reply, packet, n, 3));
     return;
@@ -178,6 +219,18 @@ void handleClient() {
   ++stats.forwarded;
 }
 
+void handleClient() {
+  int size = server.parsePacket();
+  if (size <= 0) return;
+  IPAddress ip = server.remoteIP();
+  uint16_t port = server.remotePort();
+  int n = server.read(packet, sizeof(packet));
+#ifndef ESP8266
+  server.flush();
+#endif
+  if (port) processClient(ip, port, size, n); // Port zero is reserved for the USB diagnostic.
+}
+
 void handleUpstream() {
   int size = upstream.parsePacket();
   if (size <= 0) return;
@@ -212,9 +265,56 @@ void connectWifi(const String& ssid, const String& password) {
   Serial.println("Wi-Fi connection started; use status to check.");
 }
 
+void expirePending() {
+  for (auto& p : pending) if (p.active && uint32_t(millis() - p.started) >= kTimeoutMs) {
+    ++stats.timeouts;
+    fail(p, 2);
+  }
+}
+
+// Exercise the server's actual packet handler and upstream from USB. ESP8266's
+// bundled lwIP disables UDP loopback, so this injects at the receive boundary.
+void probe(const char* name) {
+  char domain[254];
+  if (!normalize(name, domain)) { Serial.println("ERROR invalid domain"); return; }
+  if (!listening) { Serial.println("ERROR DNS is not ready; connect Wi-Fi first"); return; }
+  uint8_t query[271] = {};
+  uint16_t id = random32();
+  write16(query, id); query[2] = 1; write16(query + 4, 1);
+  size_t end = 12;
+  const char* label = domain;
+  do {
+    const char* dot = strchr(label, '.');
+    size_t length = dot ? size_t(dot - label) : strlen(label);
+    query[end++] = length;
+    memcpy(query + end, label, length); end += length;
+    label = dot ? dot + 1 : nullptr;
+  } while (label);
+  query[end++] = 0;
+  write16(query + end, 1); write16(query + end + 2, 1); end += 4;
+  probeResult = {};
+  probeResult.active = true;
+  uint32_t started = millis();
+  memcpy(packet, query, end);
+  processClient(WiFi.localIP(), 0, end, end);
+  while (uint32_t(millis() - started) < 4000) {
+    handleUpstream(); handleClient(); expirePending();
+    if (probeResult.ready) {
+      Serial.printf("PROBE domain=%s rcode=%u answers=%u bytes=%u elapsed_ms=%u mode=packet-handler\n", domain,
+        probeResult.rcode, probeResult.answers, unsigned(probeResult.bytes), uint32_t(millis() - started));
+      probeResult.active = false;
+      return;
+    }
+    delay(1);
+  }
+  probeResult.active = false;
+  Serial.println("ERROR DNS probe timed out");
+}
+
 void command(char* line) {
   if (!strcmp(line, "help")) {
-    Serial.println("help | status | block DOMAIN | unblock DOMAIN | check DOMAIN | list | clear | defaults");
+    Serial.println("help | status | block DOMAIN | unblock DOMAIN | allow DOMAIN | unallow DOMAIN");
+    Serial.println("check DOMAIN | probe DOMAIN | list | clear | defaults | flash on | flash off");
     Serial.println("upstream IPv4 | wifi SSID<TAB>PASSWORD | forget-wifi | reboot");
   } else if (!strcmp(line, "status")) status();
   else if (!strncmp(line, "block ", 6)) {
@@ -223,14 +323,38 @@ void command(char* line) {
       "OK already present" : result == Blocklist::Result::Full ? "ERROR blocklist full" : "ERROR invalid domain");
     // A newly blocked name must not escape through a previously outstanding query.
     applyBlocksToPending();
-  } else if (!strncmp(line, "unblock ", 8)) Serial.println(blocks.remove(line + 8) ? "OK removed" : "ERROR not present");
+  } else if (!strncmp(line, "unblock ", 8)) {
+    if (blocks.remove(line + 8)) Serial.println("OK removed RAM block; use check to see effective policy");
+    else Serial.println("ERROR no RAM block; use allow DOMAIN to override a flash entry");
+  } else if (!strncmp(line, "allow ", 6)) {
+    auto result = allows.add(line + 6);
+    Serial.println(result == Allowlist::Result::Added ? "OK allowed domain and subdomains (RAM)" :
+      result == Allowlist::Result::Exists ? "OK already allowed" : result == Allowlist::Result::Full ?
+      "ERROR allowlist full (32 domains / 2048 bytes)" : "ERROR invalid domain");
+  } else if (!strncmp(line, "unallow ", 8)) {
+    Serial.println(allows.remove(line + 8) ? "OK exception removed" : "ERROR no exception");
+    applyBlocksToPending();
+  } else if (!strcmp(line, "flash off")) { flashEnabled = false; Serial.println("OK flash blocking disabled until reboot"); }
+  else if (!strcmp(line, "flash on")) {
+    if (flashBlocks.fault()) Serial.println("ERROR flash list invalid; rebuild and upload filesystem");
+    else { flashEnabled = true; applyBlocksToPending(); Serial.println("OK flash blocking enabled"); }
+  }
   else if (!strncmp(line, "check ", 6)) {
     char normalized[254];
     if (!normalize(line + 6, normalized)) Serial.println("ERROR invalid domain");
-    else Serial.println(blocks.blocked(normalized) ? "BLOCKED" : "ALLOWED");
+    else {
+      bool blocked = policyBlocked(normalized);
+      if (flashEnabled && flashBlocks.fault()) Serial.println("ERROR flash blocklist unreadable");
+      else Serial.println(blocked ? "BLOCKED" : "ALLOWED");
+    }
+  } else if (!strncmp(line, "probe ", 6)) {
+    probe(line + 6);
   } else if (!strcmp(line, "list")) {
     for (size_t i = 0; i < blocks.count(); ++i) Serial.println(blocks.at(i));
     Serial.printf("OK %u domains\n", unsigned(blocks.count()));
+    Serial.printf("Flash: %u hashed domains; names are in build/blocklist-domains.txt on the host.\n", flashBlocks.count());
+    Serial.println("RAM exceptions:");
+    for (size_t i = 0; i < allows.count(); ++i) Serial.println(allows.at(i));
   } else if (!strcmp(line, "clear")) { blocks.clear(); Serial.println("OK cleared RAM blocklist"); }
   else if (!strcmp(line, "defaults")) { seed(); applyBlocksToPending(); Serial.println("OK defaults added"); }
   else if (!strncmp(line, "upstream ", 9)) {
@@ -295,7 +419,8 @@ void setup() {
   WiFi.setSleep(false);
 #endif
   seed();
-  Serial.println("\nESP-Hole: RAM DNS sinkhole. Type help. Wi-Fi setup: tools/manage.py wifi");
+  Serial.println("\nESP-Hole: flash + RAM DNS sinkhole. Type help. Wi-Fi setup: tools/manage.py wifi");
+  loadFlashBlocks();
   WifiSettings settings = loadWifi();
   if (settings.ssid[0]) connectWifi(String(settings.ssid), String(settings.password));
   memset(&settings, 0, sizeof(settings));
@@ -327,10 +452,7 @@ void loop() {
   if (listening) {
     handleUpstream();
     handleClient();
-    for (auto& p : pending) if (p.active && uint32_t(millis() - p.started) >= kTimeoutMs) {
-      ++stats.timeouts;
-      fail(p, 2);
-    }
+    expirePending();
   }
   delay(1);
 }
