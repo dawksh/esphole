@@ -134,6 +134,10 @@ def main():
         elif args.action == "load":
             load_domains(device, args.path)
         else:
+            try:
+                import readline  # Enable history and arrow-key editing for input().
+            except ImportError:
+                pass
             exchange(device, "help")
             while True:
                 try:
