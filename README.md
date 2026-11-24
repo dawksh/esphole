@@ -4,7 +4,7 @@ A DNS sinkhole for ESP8266 and ESP32 with a large flash blocklist and small RAM 
 
 It returns **NXDOMAIN** for blocked domains and their subdomains, for all DNS record types. Other queries go to `1.1.1.1` over UDP. Domain matching is case-insensitive and respects label boundaries: blocking `ads.example.com` also blocks `pixel.ads.example.com`, but allows `badads.example.com`.
 
-The downloaded bulk blocklist lives in LittleFS flash and survives reboot. Custom blocks, allow exceptions, outstanding queries, the upstream setting, and counters live in RAM. Five starter blocks are restored on reboot. Wi-Fi credentials are saved separately in flash so the board reconnects after power loss; they are not encrypted. USB setup prompts for the password without echoing it or putting it in shell history.
+The downloaded bulk blocklist lives in LittleFS flash and survives reboot. Custom blocks, allow exceptions, outstanding queries, the upstream setting, and counters live in RAM. Five starter blocks are restored on reboot. Wi-Fi credentials and IP settings are saved separately in flash so the board reconnects after power loss; credentials are not encrypted. USB setup prompts for the password without echoing it or putting it in shell history.
 
 ## Large blocklist
 
@@ -45,6 +45,42 @@ Enter your **2.4 GHz** network's SSID and password locally. The tool waits for c
 ```sh
 .venv/bin/python tools/manage.py command status
 ```
+
+Wi-Fi setup saves credentials on the **ESP itself**, not on the computer. On every restart or power cycle the firmware reads those credentials and reconnects automatically. Check `wifi_saved=yes` in `status`, or run `wifi status` in the USB shell. Passwords are never printed. Existing saved credentials are compatible with this firmware; an update does not require entering them again. `forget-wifi` explicitly removes them while preserving IP settings.
+
+### MAC address and persistent IP settings
+
+Open one USB shell:
+
+```sh
+.venv/bin/python tools/manage.py shell
+```
+
+Then use:
+
+```text
+mac
+ip
+wifi status
+```
+
+`mac` prints the station MAC for a router reservation. `ip` shows the MAC, current IP/gateway/subnet, saved address mode, and whether credentials are saved. `status` also includes `mac`, `ip_mode`, `wifi_saved`, and uptime.
+
+The default is **DHCP**, which works with a router reservation and lets the router manage addresses. To assign a static address on the ESP itself instead, save the full local network configuration:
+
+```text
+ip static 192.168.1.37 192.168.1.1 255.255.255.0
+```
+
+This validates and saves the address, gateway, and subnet mask to flash, then reconnects using the saved Wi-Fi credentials. The choice survives restarts and power loss. Reserve or exclude that same address in the router's DHCP pool and use it as the router's LAN/DHCP DNS address. Client devices stay on automatic DNS; no computer-specific override is needed.
+
+To return to router-assigned addresses:
+
+```text
+ip dhcp
+```
+
+DHCP mode is also saved persistently. `ip` and `ip static ...` work before Wi-Fi setup; changing network mode with no saved credentials stores the choice for later. If moving to another Wi-Fi network, use `ip dhcp` or enter static values appropriate for that network. Invalid addresses, network/broadcast addresses, noncontiguous masks, and gateway addresses outside the chosen subnet are rejected before saving. Saved IP records include a version and checksum; a damaged record is reported and defaults to DHCP.
 
 Use a **router-wide deployment** and leave clients on automatic DNS:
 
@@ -87,6 +123,11 @@ Shell commands:
 | Command | Effect |
 | --- | --- |
 | `status` | IP, connection state, free heap, RAM usage, flash list status/count, lookup/cache and DNS counters |
+| `mac` | Print the ESP's station MAC address for a router reservation |
+| `ip` | Show current address/gateway/subnet and saved DHCP/static mode |
+| `ip static ADDRESS GATEWAY SUBNET` | Save static IP settings and reconnect using saved Wi-Fi credentials |
+| `ip dhcp` | Save DHCP mode and reconnect using saved Wi-Fi credentials |
+| `wifi status` | Show connection and saved-credential state; never print the password |
 | `block DOMAIN` | Add a domain and block its subdomains |
 | `unblock DOMAIN` | Remove that exact RAM block; bulk/parent blocks can still apply |
 | `allow DOMAIN` | Allow a domain and its subdomains, overriding both RAM and flash blocks until reboot |
@@ -99,7 +140,7 @@ Shell commands:
 | `flash off` / `flash on` | Disable/re-enable bulk blocking until reboot |
 | `upstream IPv4` | Change the upstream resolver until reboot |
 | `wifi` | Prompt for credentials through the Python shell |
-| `forget-wifi` | Remove saved credentials and disconnect |
+| `forget-wifi` | Remove saved Wi-Fi credentials and disconnect; preserve IP settings |
 | `reboot` | Restart; custom blocks, exceptions, counters and upstream setting reset; bulk list remains |
 
 Import a **small** domain list or hosts file (`0.0.0.0 domain` / `127.0.0.1 domain`):
@@ -146,7 +187,13 @@ The original connected board's complete flash is backed up locally in `backups/o
 sh tools/test.sh
 ```
 
-Native C++ tests run under AddressSanitizer and UndefinedBehaviorSanitizer. They cover suffix boundaries, normalization, both RAM limits, removal/reclamation, A/AAAA questions, NXDOMAIN/SERVFAIL/truncation, EDNS, maximum-length names, malformed packets, and 100,000 randomized packets per RAM profile. Flash tests exhaustively check membership through 600,000 entries, boundary buckets, checksum/sort/header corruption, failed reads, and cache behavior. When generated artifacts are present, tests also check every downloaded domain and its subdomains, plus 10,000 unlisted names. Python tests verify source parsing and the binary format.
+An optional hardware test checks the MAC command, rejects an invalid IP, saves the currently assigned address as static, reboots to verify persistence, then restores DHCP and reboots again. It requires saved Wi-Fi credentials and an initially DHCP-configured board; close other USB shells first:
+
+```sh
+.venv/bin/python tools/test_network_device.py --port /dev/cu.usbserial-210
+```
+
+Native C++ tests run under AddressSanitizer and UndefinedBehaviorSanitizer. They cover suffix boundaries, normalization, both RAM limits, removal/reclamation, A/AAAA questions, NXDOMAIN/SERVFAIL/truncation, EDNS, maximum-length names, malformed packets, and 100,000 randomized packets per RAM profile. Flash tests exhaustively check membership through 600,000 entries, boundary buckets, checksum/sort/header corruption, failed reads, and cache behavior. When generated artifacts are present, tests also check every downloaded domain and its subdomains, plus 10,000 unlisted names. Network-setting tests cover strict IPv4 parsing, subnet/gateway validation, DHCP/static serialization, checksum corruption, and unsupported record versions. Python tests verify source parsing and the bulk-list binary format.
 
 This first version is a **UDP DNS proxy**, with IPv4 transport and up to 6 outstanding upstream queries on ESP8266 (12 on ESP32). It preserves record types (including AAAA), validates upstream address/port/transaction ID/question, and returns SERVFAIL after 2.5 seconds or when the pending table is full. It supports one ordinary uncompressed question and an optional EDNS OPT record, with packets up to 1,232 bytes. Oversized client requests are dropped; oversized replies are marked truncated. **TCP DNS fallback, DNSSEC validation, DNS caching, and DoH/DoT are not implemented**, so lookups that require TCP retry will fail. DNS forwarding needs a Wi-Fi connection; USB blocklist commands work offline.
 
