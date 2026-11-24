@@ -82,6 +82,8 @@ ip dhcp
 
 DHCP mode is also saved persistently. `ip` and `ip static ...` work before Wi-Fi setup; changing network mode with no saved credentials stores the choice for later. If moving to another Wi-Fi network, use `ip dhcp` or enter static values appropriate for that network. Invalid addresses, network/broadcast addresses, noncontiguous masks, and gateway addresses outside the chosen subnet are rejected before saving. Saved IP records include a version and checksum; a damaged record is reported and defaults to DHCP.
 
+`ip_settings` distinguishes `default` (no saved IP record), `saved`, `invalid` (bad record type, length or content), and `unavailable` (storage could not be opened/read). ESP32 reads NVS without creating a first-boot namespace or changing saved credentials; its existing IP record format is preserved. Invalid or unavailable settings use DHCP.
+
 Use a **router-wide deployment** and leave clients on automatic DNS:
 
 1. Reserve the board's address in the router's DHCP reservation/static lease settings. The connected board is `ec:fa:bc:df:93:09`; its current address is `192.168.1.37`.
@@ -202,5 +204,7 @@ This first version is a **UDP DNS proxy**, with IPv4 transport and up to 6 outst
 While bulk filtering is enabled, an invalid or unreadable flash index fails DNS closed, including RAM allow exceptions and outstanding queries. Pending clients receive SERVFAIL, and later upstream replies for cancelled queries are ignored. A failed read during `flash on` is reported as an error. Explicitly using `flash off` bypasses the bulk index while retaining RAM rules.
 
 Native firmware regression tests compile `src/main.cpp` for both board profiles with host adapters for sockets, flash and other hardware. They exercise pending-query rechecks, injected flash-read failures, stale upstream replies and explicit bulk-filter bypass without connecting to a physical board.
+
+These tests also cover upstream-command rejection without state changes, saved-IP compatibility on both profiles, and ESP32 NVS missing/open/read/type/length error handling.
 
 API references: [ESP8266 UDP API](https://arduino-esp8266.readthedocs.io/en/stable/esp8266wifi/udp-class.html), [ESP32 Wi-Fi API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/wifi.html), [ESP8266 PlatformIO target](https://docs.platformio.org/en/stable/boards/espressif8266/esp12e.html).

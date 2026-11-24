@@ -9,6 +9,7 @@ extern "C" {
 #include <WiFi.h>
 #include <Preferences.h>
 #include <esp_system.h>
+#include <nvs.h>
 #endif
 #include <WiFiUdp.h>
 #include <LittleFS.h>
@@ -80,11 +81,28 @@ void loadIpSettings() {
   bool present = false;
   for (uint8_t byte : bytes) if (byte != 0xff) present = true;
 #else
-  if (!prefs.begin("esphole", true)) return;
-  size_t length = prefs.getBytesLength("ipconfig");
-  bool present = length != 0;
-  if (length == sizeof(bytes)) prefs.getBytes("ipconfig", bytes, sizeof(bytes));
-  prefs.end();
+  // Preferences::begin returns only a bool, losing the distinction between a
+  // missing first-boot namespace and a broken NVS store. Keep this read-only.
+  nvs_handle_t handle;
+  esp_err_t error = nvs_open("esphole", NVS_READONLY, &handle);
+  if (error == ESP_ERR_NVS_NOT_FOUND) return;
+  if (error != ESP_OK) {
+    ipStorageState = "unavailable";
+    Serial.println("IP settings storage unavailable; using DHCP.");
+    return;
+  }
+  size_t length = sizeof(bytes);
+  error = nvs_get_blob(handle, "ipconfig", bytes, &length);
+  nvs_close(handle);
+  if (error == ESP_ERR_NVS_NOT_FOUND) return;
+  if (error != ESP_OK && error != ESP_ERR_NVS_TYPE_MISMATCH && error != ESP_ERR_NVS_INVALID_LENGTH) {
+    ipStorageState = "unavailable";
+    Serial.println("IP settings read failed; using DHCP.");
+    return;
+  }
+  bool present = true;
+  // Wrong-type or incomplete records use the same invalid-record fallback below.
+  if (error != ESP_OK || length != sizeof(bytes)) memset(bytes, 0, sizeof(bytes));
 #endif
   if (!present) return;
   if (decodeIpConfig(bytes, ipConfig)) ipStorageState = "saved";

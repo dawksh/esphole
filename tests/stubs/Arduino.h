@@ -157,18 +157,31 @@ struct FilesystemAdapter {
 };
 inline FilesystemAdapter LittleFS;
 
+struct NvsStorage {
+  bool namespacePresent = false, hasBlob = false, opened = false;
+  int openError = 0, readError = 0, opens = 0, closes = 0, lastMode = -1;
+  std::vector<uint8_t> blob;
+};
+inline NvsStorage testNvs;
+
 class Preferences {
  public:
   std::map<std::string, std::string> strings;
-  std::vector<uint8_t> blob;
-  bool begin(const char*, bool) { return true; }
+  bool begin(const char*, bool readOnly) {
+    if (testNvs.openError || (readOnly && !testNvs.namespacePresent)) return false;
+    if (!readOnly) testNvs.namespacePresent = true;
+    return true;
+  }
   void end() {}
-  size_t getBytesLength(const char*) { return blob.size(); }
+  size_t getBytesLength(const char*) { return testNvs.blob.size(); }
   size_t getBytes(const char*, void* out, size_t n) {
-    n = std::min(n, blob.size()); std::memcpy(out, blob.data(), n); return n;
+    n = std::min(n, testNvs.blob.size());
+    if (n) std::memcpy(out, testNvs.blob.data(), n);
+    return n;
   }
   size_t putBytes(const char*, const void* p, size_t n) {
-    const auto* bytes = static_cast<const uint8_t*>(p); blob.assign(bytes, bytes + n); return n;
+    const auto* bytes = static_cast<const uint8_t*>(p);
+    testNvs.blob.assign(bytes, bytes + n); testNvs.hasBlob = true; return n;
   }
   size_t putString(const char* key, const char* value) { strings[key] = value; return std::strlen(value); }
   String getString(const char* key) { return strings[key]; }

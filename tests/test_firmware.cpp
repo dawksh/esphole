@@ -14,6 +14,11 @@ void resetFirmware() {
   for (auto& p : pending) p = Pending{};
   resolver = IPAddress(1,1,1,1); probeResult = ProbeResult{};
   Serial.output.clear(); testMillis = 0; testRandom = 0;
+  ipConfig = IpConfig{}; ipStorageState = "default"; wifiSaved = false;
+  testNvs = NvsStorage{}; EEPROM = EepromAdapter{};
+#ifndef ESP8266
+  prefs = Preferences{};
+#endif
 }
 
 void runCommand(const char* text) {
@@ -137,11 +142,84 @@ void testUpstreamValidation() {
   ask("allowed.example", 78);
   assert(upstream.sent.back().ip == IPAddress(8,8,4,4));
 }
+
+void testSavedIpCompatibility() {
+  resetFirmware(); loadIpSettings();
+  assert(!ipConfig.isStatic && std::string(ipStorageState) == "default");
+  IpConfig saved;
+  assert(parseStaticIp("192.168.1.37", "192.168.1.1", "255.255.255.0", saved));
+#ifdef ESP8266
+  EEPROM.bytes[0] = 0xa5; // Existing credential bytes must survive IP operations.
+#else
+  prefs.strings["ssid"] = "stored-network";
+  prefs.strings["pass"] = "test-password";
+#endif
+  assert(saveIpSettings(saved));
+  uint8_t encoded[kIpRecordBytes];
+  assert(encodeIpConfig(saved, encoded));
+#ifdef ESP8266
+  assert(EEPROM.bytes[0] == 0xa5);
+  assert(std::memcmp(EEPROM.bytes.data() + kIpEepromOffset, encoded, sizeof(encoded)) == 0);
+#else
+  assert(testNvs.blob == std::vector<uint8_t>(encoded, encoded + sizeof(encoded)));
+#endif
+  ipConfig = IpConfig{}; ipStorageState = "default";
+  loadIpSettings();
+  assert(std::string(ipStorageState) == "saved");
+  assert(ipConfig.isStatic && ipConfig.address == saved.address && ipConfig.gateway == saved.gateway && ipConfig.subnet == saved.subnet);
+#ifdef ESP8266
+  EEPROM.bytes[kIpEepromOffset + 28] ^= 1;
+#else
+  assert(prefs.strings["ssid"] == "stored-network" && prefs.strings["pass"] == "test-password");
+  testNvs.blob[28] ^= 1;
+#endif
+  ipConfig = IpConfig{}; ipStorageState = "default";
+  loadIpSettings();
+  assert(std::string(ipStorageState) == "invalid" && !ipConfig.isStatic);
+}
+
+#ifndef ESP8266
+void testNvsDiagnostics() {
+  resetFirmware();
+  testNvs.openError = ESP_ERR_NVS_NOT_INITIALIZED;
+  loadIpSettings();
+  assert(std::string(ipStorageState) == "unavailable" && !ipConfig.isStatic);
+  assert(!testNvs.opened && testNvs.closes == 0);
+
+  resetFirmware(); loadIpSettings(); // First boot must not create a namespace.
+  assert(std::string(ipStorageState) == "default" && !testNvs.namespacePresent);
+  assert(testNvs.lastMode == NVS_READONLY && testNvs.closes == 0);
+
+  resetFirmware(); testNvs.namespacePresent = true;
+  loadIpSettings(); // Existing credentials, but no saved IP record.
+  assert(std::string(ipStorageState) == "default" && !testNvs.opened && testNvs.closes == 1);
+
+  resetFirmware(); testNvs.namespacePresent = true; testNvs.readError = ESP_FAIL;
+  loadIpSettings();
+  assert(std::string(ipStorageState) == "unavailable" && !testNvs.opened && testNvs.closes == 1);
+
+  resetFirmware(); testNvs.namespacePresent = true; testNvs.readError = ESP_ERR_NVS_TYPE_MISMATCH;
+  loadIpSettings();
+  assert(std::string(ipStorageState) == "invalid" && !testNvs.opened && testNvs.closes == 1);
+
+  for (size_t length : {size_t(0), kIpRecordBytes - 1, kIpRecordBytes + 1}) {
+    resetFirmware(); testNvs.namespacePresent = true; testNvs.hasBlob = true;
+    testNvs.blob.resize(length, 0);
+    loadIpSettings();
+    assert(std::string(ipStorageState) == "invalid" && !ipConfig.isStatic);
+    assert(!testNvs.opened && testNvs.closes == 1);
+  }
+}
+#endif
 } // namespace
 
 int main() {
   testHealthyRecheck(); testFaultDuringRecheck(false); testFaultDuringRecheck(true);
   testFaultBeforeAnswer(); testExplicitDisableAfterFault();
   testUpstreamValidation();
-  std::cout << "PASS: firmware pending fault handling, stale replies, allow/fault precedence, explicit flash bypass and upstream validation\n";
+  testSavedIpCompatibility();
+#ifndef ESP8266
+  testNvsDiagnostics();
+#endif
+  std::cout << "PASS: firmware pending faults, stale replies, upstream validation, IP storage compatibility and settings diagnostics\n";
 }
