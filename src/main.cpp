@@ -14,6 +14,7 @@ extern "C" {
 #include <LittleFS.h>
 #include <core.h>
 #include <flash_index.h>
+#include <network_config.h>
 
 using namespace sinkhole;
 namespace {
@@ -62,7 +63,50 @@ WiFiUDP server, upstream;
 Preferences prefs;
 #endif
 struct WifiSettings { uint32_t magic; char ssid[33]; char password[64]; };
+static_assert(sizeof(WifiSettings) <= kIpEepromOffset, "IP settings must not overwrite existing Wi-Fi credentials");
 constexpr uint32_t kSettingsMagic = 0x45534831;
+bool wifiSaved = false;
+IpConfig ipConfig;
+const char* ipStorageState = "default";
+
+IPAddress ipAddress(uint32_t value) { return IPAddress(uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)); }
+void loadIpSettings() {
+  uint8_t bytes[kIpRecordBytes] = {};
+#ifdef ESP8266
+  EEPROM.begin(512);
+  if (EEPROM.length() != 512) { EEPROM.end(); ipStorageState = "unavailable"; return; }
+  for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = EEPROM.read(kIpEepromOffset + i);
+  EEPROM.end();
+  bool present = false;
+  for (uint8_t byte : bytes) if (byte != 0xff) present = true;
+#else
+  if (!prefs.begin("esphole", true)) return;
+  size_t length = prefs.getBytesLength("ipconfig");
+  bool present = length != 0;
+  if (length == sizeof(bytes)) prefs.getBytes("ipconfig", bytes, sizeof(bytes));
+  prefs.end();
+#endif
+  if (!present) return;
+  if (decodeIpConfig(bytes, ipConfig)) ipStorageState = "saved";
+  else { ipStorageState = "invalid"; Serial.println("Saved IP settings invalid; using DHCP. Type ip dhcp to repair."); }
+}
+bool saveIpSettings(const IpConfig& next) {
+  uint8_t bytes[kIpRecordBytes];
+  if (!encodeIpConfig(next, bytes)) return false;
+#ifdef ESP8266
+  EEPROM.begin(512);
+  if (EEPROM.length() != 512) { EEPROM.end(); return false; }
+  for (size_t i = 0; i < sizeof(bytes); ++i) EEPROM.write(kIpEepromOffset + i, bytes[i]);
+  bool saved = EEPROM.commit();
+  EEPROM.end();
+#else
+  if (!prefs.begin("esphole", false)) return false;
+  bool saved = prefs.putBytes("ipconfig", bytes, sizeof(bytes)) == sizeof(bytes);
+  prefs.end();
+#endif
+  if (saved) { ipConfig = next; ipStorageState = "saved"; }
+  return saved;
+}
 bool saveWifi(const char* ssid, const char* password) {
 #ifdef ESP8266
   WifiSettings settings = {};
@@ -70,23 +114,27 @@ bool saveWifi(const char* ssid, const char* password) {
   strlcpy(settings.ssid, ssid, sizeof(settings.ssid));
   strlcpy(settings.password, password, sizeof(settings.password));
   EEPROM.begin(512);
+  if (EEPROM.length() != 512) { EEPROM.end(); memset(&settings, 0, sizeof(settings)); return false; }
   EEPROM.put(0, settings);
   bool saved = EEPROM.commit();
   EEPROM.end();
   memset(&settings, 0, sizeof(settings));
-  return saved;
 #else
   if (!prefs.begin("esphole", false)) return false;
   bool saved = prefs.putString("ssid", ssid) == strlen(ssid) &&
                prefs.putString("pass", password) == strlen(password);
+  saved = saved && prefs.isKey("ssid") && prefs.isKey("pass") &&
+          prefs.getString("ssid") == ssid && prefs.getString("pass") == password;
   prefs.end();
-  return saved;
 #endif
+  if (saved) wifiSaved = *ssid != 0;
+  return saved;
 }
 WifiSettings loadWifi() {
   WifiSettings settings = {};
 #ifdef ESP8266
   EEPROM.begin(512);
+  if (EEPROM.length() != 512) { EEPROM.end(); return settings; }
   EEPROM.get(0, settings);
   EEPROM.end();
   if (settings.magic != kSettingsMagic) memset(&settings, 0, sizeof(settings));
@@ -162,6 +210,8 @@ void status() {
   Serial.printf("flash_status=%s flash_enabled=%u flash_domains=%u flash_capacity=%u flash_bytes=%u flash_reads=%u cache_hits=%u allow_domains=%u\n",
     flashBlocks.stateName(), unsigned(flashEnabled), flashBlocks.count(), kMaxFlashDomains,
     flashBytes, flashBlocks.reads(), flashBlocks.cacheHits(), unsigned(allows.count()));
+  Serial.printf("mac=%s ip_mode=%s wifi_saved=%s ip_settings=%s uptime_s=%u\n", WiFi.macAddress().c_str(),
+    ipConfig.isStatic ? "static" : "dhcp", wifiSaved ? "yes" : "no", ipStorageState, uint32_t(millis() / 1000));
 }
 
 void processClient(IPAddress ip, uint16_t port, int size, int n) {
@@ -260,9 +310,49 @@ void handleUpstream() {
 void connectWifi(const String& ssid, const String& password) {
   cancelPending();
   server.stop(); upstream.stop(); listening = false;
-  WiFi.disconnect();
+  WiFi.disconnect(false, false);
+  bool configured = ipConfig.isStatic ?
+    WiFi.config(ipAddress(ipConfig.address), ipAddress(ipConfig.gateway), ipAddress(ipConfig.subnet), resolver) :
+    WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+  if (!configured) { Serial.println("ERROR applying IP settings; use ip dhcp to recover"); return; }
   WiFi.begin(ssid.c_str(), password.c_str());
   Serial.println("Wi-Fi connection started; use status to check.");
+}
+
+void showIp() {
+  Serial.printf("mac=%s mode=%s current_ip=%s gateway=%s subnet=%s wifi_saved=%s ip_settings=%s\n",
+    WiFi.macAddress().c_str(), ipConfig.isStatic ? "static" : "dhcp", WiFi.localIP().toString().c_str(),
+    WiFi.gatewayIP().toString().c_str(), WiFi.subnetMask().toString().c_str(), wifiSaved ? "yes" : "no", ipStorageState);
+  if (ipConfig.isStatic) Serial.printf("saved_ip=%s saved_gateway=%s saved_subnet=%s\n",
+    ipAddress(ipConfig.address).toString().c_str(), ipAddress(ipConfig.gateway).toString().c_str(),
+    ipAddress(ipConfig.subnet).toString().c_str());
+}
+
+void reconnectSavedWifi() {
+  WifiSettings settings = loadWifi();
+  if (settings.ssid[0]) connectWifi(String(settings.ssid), String(settings.password));
+  else Serial.println("IP settings saved. No Wi-Fi credentials saved yet; run tools/manage.py wifi.");
+  memset(&settings, 0, sizeof(settings));
+}
+
+void setIp(char* arguments) {
+  IpConfig next;
+  if (strcmp(arguments, "dhcp")) {
+    char* context = nullptr;
+    char* mode = strtok_r(arguments, " \t", &context);
+    char* address = strtok_r(nullptr, " \t", &context);
+    char* gateway = strtok_r(nullptr, " \t", &context);
+    char* subnet = strtok_r(nullptr, " \t", &context);
+    if (!mode || strcmp(mode, "static") || !address || !gateway || !subnet || strtok_r(nullptr, " \t", &context)) {
+      Serial.println("ERROR use ip static ADDRESS GATEWAY SUBNET, or ip dhcp"); return;
+    }
+    if (!parseStaticIp(address, gateway, subnet, next)) {
+      Serial.println("ERROR invalid static IP: use host addresses in the same subnet, a contiguous /1-/30 mask, and distinct IP/gateway"); return;
+    }
+  }
+  if (!saveIpSettings(next)) { Serial.println("ERROR saving IP settings; current settings unchanged"); return; }
+  Serial.printf("OK %s IP settings saved to flash; reconnecting Wi-Fi\n", next.isStatic ? "static" : "DHCP");
+  reconnectSavedWifi();
 }
 
 void expirePending() {
@@ -316,7 +406,15 @@ void command(char* line) {
     Serial.println("help | status | block DOMAIN | unblock DOMAIN | allow DOMAIN | unallow DOMAIN");
     Serial.println("check DOMAIN | probe DOMAIN | list | clear | defaults | flash on | flash off");
     Serial.println("upstream IPv4 | wifi SSID<TAB>PASSWORD | forget-wifi | reboot");
+    Serial.println("mac | ip | ip static ADDRESS GATEWAY SUBNET | ip dhcp | wifi status");
   } else if (!strcmp(line, "status")) status();
+  else if (!strcmp(line, "mac")) Serial.printf("mac=%s\n", WiFi.macAddress().c_str());
+  else if (!strcmp(line, "ip")) showIp();
+  else if (!strncmp(line, "ip ", 3)) setIp(line + 3);
+  else if (!strcmp(line, "wifi status")) {
+    Serial.printf("wifi=%s wifi_saved=%s credentials_storage=flash password=hidden\n",
+      WiFi.status() == WL_CONNECTED ? "connected" : "disconnected", wifiSaved ? "yes" : "no");
+  }
   else if (!strncmp(line, "block ", 6)) {
     auto result = blocks.add(line + 6);
     Serial.println(result == Blocklist::Result::Added ? "OK added" : result == Blocklist::Result::Exists ?
@@ -373,6 +471,7 @@ void command(char* line) {
       Serial.println("ERROR SSID must be 1-32 bytes; password empty or 8-63 bytes"); return;
     }
     if (!saveWifi(line + 5, password)) { Serial.println("ERROR saving Wi-Fi settings"); return; }
+    Serial.println("OK Wi-Fi credentials saved to flash; reconnects after restart");
     connectWifi(String(line + 5), String(password));
   } else if (!strcmp(line, "forget-wifi")) {
     cancelPending();
@@ -420,8 +519,10 @@ void setup() {
 #endif
   seed();
   Serial.println("\nESP-Hole: flash + RAM DNS sinkhole. Type help. Wi-Fi setup: tools/manage.py wifi");
+  loadIpSettings();
   loadFlashBlocks();
   WifiSettings settings = loadWifi();
+  wifiSaved = settings.ssid[0] != 0;
   if (settings.ssid[0]) connectWifi(String(settings.ssid), String(settings.password));
   memset(&settings, 0, sizeof(settings));
 }
