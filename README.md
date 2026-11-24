@@ -1,10 +1,36 @@
 # ESP-Hole
 
-A small, RAM-resident DNS sinkhole for ESP8266 and ESP32. The USB-connected board in this workspace was identified by esptool as an **ESP8266EX, 4 MB flash**, so the default build targets that chip. An ESP32 build is included.
+A DNS sinkhole for ESP8266 and ESP32 with a large flash blocklist and small RAM overrides. The USB-connected board in this workspace was identified by esptool as an **ESP8266EX, 4 MB flash**, so the default build targets that chip. An ESP32 build is included.
 
 It returns **NXDOMAIN** for blocked domains and their subdomains, for all DNS record types. Other queries go to `1.1.1.1` over UDP. Domain matching is case-insensitive and respects label boundaries: blocking `ads.example.com` also blocks `pixel.ads.example.com`, but allows `badads.example.com`.
 
-The blocklist, outstanding queries, upstream setting, and counters live in RAM. Custom blocks disappear on reboot; five starter domains are restored. Only Wi-Fi credentials are saved to the board's flash so it can reconnect after power loss. They are not encrypted. The USB setup tool prompts for the password without echoing it or putting it in shell history.
+The downloaded bulk blocklist lives in LittleFS flash and survives reboot. Custom blocks, allow exceptions, outstanding queries, the upstream setting, and counters live in RAM. Five starter blocks are restored on reboot. Wi-Fi credentials are saved separately in flash so the board reconnects after power loss; they are not encrypted. USB setup prompts for the password without echoing it or putting it in shell history.
+
+## Large blocklist
+
+The default sources are the same ones used by [M-Abozaid/esp32-c3-adblock](https://github.com/M-Abozaid/esp32-c3-adblock/blob/main/tools/build_blocklist.py):
+
+- [StevenBlack base hosts](https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts)
+- [HaGeZi Multi Light](https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt)
+
+The first downloaded snapshot contains **137,062 domains**, taking **685,342 bytes** including the file header. Download dates, source checksums, entry counts, hash collisions, and the artifact checksum are recorded in [data/blocklist.json](data/blocklist.json). Counts change as the upstream lists change. The generated binary is excluded from Git; rebuild it with:
+
+```sh
+.venv/bin/python tools/build_blocklist.py
+.venv/bin/pio run -e esp8266 -t uploadfs --upload-port /dev/cu.usbserial-210
+```
+
+The builder accepts explicit source URLs or local domain/hosts/basic Adblock files after the output path. It rejects failed/empty downloads, IP addresses, and unsupported filter syntax. Downloads complete before replacing the current artifact. Adblock `@@` rules remove exact entries during the build; use the device's RAM `allow` command for exceptions to parent-domain blocking.
+
+An optional larger profile uses the reference project's documented **StevenBlack fakenews/gambling/porn/social + HaGeZi Ultimate** sources. This also blocks social/messaging sites; enable it explicitly:
+
+```sh
+.venv/bin/python tools/build_blocklist.py --aggressive
+```
+
+The bulk file stores sorted **40-bit FNV-1a fingerprints**, five bytes per entry. The firmware validates the version, length, CRC32, capacity, and strict sort order before enabling it. A sparse index and membership cache occupy **4,768 bytes** in the native test build; the rest stays in flash. Both searches cover their complete range, without truncating large buckets. The format supports **600,000 entries** (3,000,032 bytes); both board builds allocate approximately 3 MB of filesystem space with one application slot. Other filesystem files consume some of that space. A lookup read failure returns SERVFAIL instead of silently bypassing the bulk list.
+
+Fingerprints can collide: an unlisted name sharing a hash with a blocked name can be blocked too. The current snapshot has no collisions among its source domains; this does not guarantee that unrelated query names never collide. Names cannot be reconstructed from hashes. The builder saves the canonical domain names in `build/blocklist-domains.txt` on the computer.
 
 ## Set up the connected board
 
@@ -32,12 +58,13 @@ dig @BOARD_IP example.com A           # Forwarded upstream
 
 The `blocked`, `forwarded`, and `answered` counters in `status` should increase. If allowed names fail, check Wi-Fi connectivity and whether the network permits UDP DNS to `1.1.1.1`. You can use a reachable LAN resolver with `command upstream 192.168.1.1`.
 
-## Manage the RAM blocklist
+## Manage blocking over USB
 
 ```sh
 .venv/bin/python tools/manage.py command block example.org
 .venv/bin/python tools/manage.py command check sub.example.org
 .venv/bin/python tools/manage.py command unblock example.org
+.venv/bin/python tools/manage.py command allow needed.example.org
 .venv/bin/python tools/manage.py command list
 .venv/bin/python tools/manage.py shell
 ```
@@ -46,17 +73,21 @@ Shell commands:
 
 | Command | Effect |
 | --- | --- |
-| `status` | IP, connection state, free heap, blocklist usage, DNS counters |
+| `status` | IP, connection state, free heap, RAM usage, flash list status/count, lookup/cache and DNS counters |
 | `block DOMAIN` | Add a domain and block its subdomains |
-| `unblock DOMAIN` | Remove that exact block; a parent-domain block still applies |
+| `unblock DOMAIN` | Remove that exact RAM block; bulk/parent blocks can still apply |
+| `allow DOMAIN` | Allow a domain and its subdomains, overriding both RAM and flash blocks until reboot |
+| `unallow DOMAIN` | Remove a RAM allow exception |
 | `check DOMAIN` | Report whether the effective policy blocks it |
-| `list` | Print the current sorted blocklist |
-| `clear` | Remove every RAM block, including starter domains |
+| `probe DOMAIN` | Inject an A query into the server's packet handler; report RCODE, answers and elapsed time. Allowed queries use the real upstream UDP socket. This does not test receiving LAN packets. |
+| `list` | Print custom RAM blocks, flash count, and RAM exceptions |
+| `clear` | Remove RAM blocks, including starter domains; the bulk list and exceptions remain |
 | `defaults` | Add the five starter domains again |
+| `flash off` / `flash on` | Disable/re-enable bulk blocking until reboot |
 | `upstream IPv4` | Change the upstream resolver until reboot |
 | `wifi` | Prompt for credentials through the Python shell |
 | `forget-wifi` | Remove saved credentials and disconnect |
-| `reboot` | Restart; custom blocks, counters and upstream setting reset |
+| `reboot` | Restart; custom blocks, exceptions, counters and upstream setting reset; bulk list remains |
 
 Import a **small** domain list or hosts file (`0.0.0.0 domain` / `127.0.0.1 domain`):
 
@@ -64,7 +95,7 @@ Import a **small** domain list or hosts file (`0.0.0.0 domain` / `127.0.0.1 doma
 .venv/bin/python tools/manage.py load path/to/domains.txt
 ```
 
-Imports add to the current list. If capacity is reached, already-added entries remain. Storage is bounded by **512 entries / 16 KiB of domain text on ESP8266**, or **1,024 entries / 32 KiB on ESP32**, whichever fills first. Removing entries reclaims space. Use ASCII/Punycode domains, not URLs or adblock filter syntax. Blocking is suffix-based, so prefer a short list of parent domains. The starter list is a demonstration, not a comprehensive ad filter:
+`manage.py load` imports small lists into RAM; use `build_blocklist.py` for large lists in flash. RAM imports add to existing custom blocks. If capacity is reached, already-added entries remain. Custom storage is bounded by **512 entries / 16 KiB of text on ESP8266**, or **1,024 entries / 32 KiB on ESP32**. Exceptions have a separate **32-entry / 2 KiB** budget. Removing entries reclaims space. Use ASCII/Punycode domains. The five RAM starter domains are:
 
 ```text
 doubleclick.net
@@ -74,18 +105,20 @@ google-analytics.com
 ads.example.test
 ```
 
-Use `--port /dev/cu.usbserial-210` before the subcommand if several USB serial devices are connected. Close other serial monitors first. The Python tool leaves reset lines inactive so successive commands preserve RAM state.
+Use `--port /dev/cu.usbserial-210` before the subcommand if several USB serial devices are connected. Close other serial monitors first. The tool leaves reset lines inactive and waits for a status response before sending your command. Some adapters still reset on open; use one `shell` session when editing RAM state on those adapters.
 
 ## Build and flash
 
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+.venv/bin/python tools/build_blocklist.py
 .venv/bin/pio run -e esp8266
 .venv/bin/pio run -e esp8266 -t upload --upload-port /dev/cu.usbserial-210
+.venv/bin/pio run -e esp8266 -t uploadfs --upload-port /dev/cu.usbserial-210
 ```
 
-For an actual ESP32, select `-e esp32dev`. The target configurations use pinned PlatformIO platforms with Arduino cores. Both boards use USB serial at 115200 baud. Firmware code is in `src/main.cpp`; the Arduino-independent blocklist and DNS wire parser are in `lib/sinkhole/core.h`.
+For an actual ESP32, select `-e esp32dev` in both upload commands. The target configurations use pinned PlatformIO platforms with Arduino cores. Both boards use USB serial at 115200 baud. Firmware code is in `src/main.cpp`; the portable DNS/RAM policy and flash index are in `lib/sinkhole/`. Filesystem uploads replace bulk data; saved Wi-Fi credentials are outside that partition.
 
 The original connected board's complete flash is backed up locally in `backups/original-esp8266-4mb.bin` before the first upload. Keep it private: full flash backups can contain credentials from the prior firmware. Restore it to the **same ESP8266** with:
 
@@ -100,7 +133,7 @@ The original connected board's complete flash is backed up locally in `backups/o
 sh tools/test.sh
 ```
 
-Native C++ tests run under AddressSanitizer and UndefinedBehaviorSanitizer. They cover suffix boundaries, normalization, both storage limits, removal/reclamation, A/AAAA questions, NXDOMAIN/SERVFAIL/truncation, EDNS, maximum-length names, malformed packets, and 100,000 randomized packets.
+Native C++ tests run under AddressSanitizer and UndefinedBehaviorSanitizer. They cover suffix boundaries, normalization, both RAM limits, removal/reclamation, A/AAAA questions, NXDOMAIN/SERVFAIL/truncation, EDNS, maximum-length names, malformed packets, and 100,000 randomized packets per RAM profile. Flash tests exhaustively check membership through 600,000 entries, boundary buckets, checksum/sort/header corruption, failed reads, and cache behavior. When generated artifacts are present, tests also check every downloaded domain and its subdomains, plus 10,000 unlisted names. Python tests verify source parsing and the binary format.
 
 This first version is a **UDP DNS proxy**, with IPv4 transport and up to 6 outstanding upstream queries on ESP8266 (12 on ESP32). It preserves record types (including AAAA), validates upstream address/port/transaction ID/question, and returns SERVFAIL after 2.5 seconds or when the pending table is full. It supports one ordinary uncompressed question and an optional EDNS OPT record, with packets up to 1,232 bytes. Oversized client requests are dropped; oversized replies are marked truncated. **TCP DNS fallback, DNSSEC validation, DNS caching, and DoH/DoT are not implemented**, so lookups that require TCP retry will fail. DNS forwarding needs a Wi-Fi connection; USB blocklist commands work offline.
 
