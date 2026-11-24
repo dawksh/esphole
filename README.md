@@ -58,6 +58,12 @@ dig @BOARD_IP example.com A           # Forwarded upstream
 
 The `blocked`, `forwarded`, and `answered` counters in `status` should increase. If allowed names fail, check Wi-Fi connectivity and whether the network permits UDP DNS to `1.1.1.1`. You can use a reachable LAN resolver with `command upstream 192.168.1.1`.
 
+If `dig @BOARD_IP ... +time=2 +tries=1` times out, compare `status` before and after the lookup in the **same open USB shell**. Check `wifi=connected`, the current `ip`, and `dns=ready`. If `queries` stays unchanged, the request has not reached the DNS handler; changing the blocklist or clearing DNS caches will not fix that reachability issue. USB `probe` commands also increment `queries`, so avoid running one during the comparison.
+
+On macOS, applications can be denied access to LAN devices even when public DNS works. Use Apple's Terminal.app for the direct lookup, or enable the app running your terminal under **System Settings → Privacy & Security → Local Network**. Apple's [local network privacy documentation](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy#macOS-considerations) explains that tools launched from Terminal are automatically allowed, while tools launched by other apps inherit that app's access. A Network.framework path reason of `localNetworkDenied` confirms this restriction for the process doing the test. If the app is allowed and requests still do not arrive, check guest Wi-Fi/client isolation and that both devices are on the same LAN.
+
+Once direct lookups work, check `scutil --dns` on macOS to confirm the system actually uses the ESP address. Manual public resolvers, VPN DNS overrides, and browser DNS-over-HTTPS can bypass the blocker. A previously resolved site can also remain reachable through DNS caches and existing browser connections.
+
 ## Manage blocking over USB
 
 ```sh
