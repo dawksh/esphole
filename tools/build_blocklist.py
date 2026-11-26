@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
 import urllib.request
 import zlib
 
@@ -161,4 +162,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"ERROR: {error}")
