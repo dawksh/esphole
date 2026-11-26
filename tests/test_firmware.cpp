@@ -211,6 +211,26 @@ void testNvsDiagnostics() {
   }
 }
 #endif
+void testDefaultsCapacity() {
+  resetFirmware();
+  for (size_t i = 0; i < kMaxDomains; ++i)
+    assert(blocks.add((std::to_string(i) + ".test").c_str()) == Blocklist::Result::Added);
+  runCommand("defaults");
+  assert(Serial.output.find("ERROR RAM blocklist full") != std::string::npos);
+  assert(Serial.output.find("OK defaults added") == std::string::npos);
+  assert(blocks.count() == kMaxDomains);
+  for (size_t i = 0; i < 5; ++i)
+    assert(blocks.remove((std::to_string(i) + ".test").c_str()));
+  Serial.output.clear();
+  runCommand("defaults");
+  assert(Serial.output.find("OK defaults added") != std::string::npos);
+  assert(blocks.count() == kMaxDomains);
+  for (const char* seed : kSeeds) assert(blocks.blocked(seed));
+  Serial.output.clear();
+  runCommand("defaults");
+  assert(Serial.output.find("OK defaults added") != std::string::npos);
+  assert(blocks.count() == kMaxDomains);
+}
 } // namespace
 
 int main() {
@@ -218,6 +238,7 @@ int main() {
   testFaultBeforeAnswer(); testExplicitDisableAfterFault();
   testUpstreamValidation();
   testSavedIpCompatibility();
+  testDefaultsCapacity();
 #ifndef ESP8266
   testNvsDiagnostics();
 #endif

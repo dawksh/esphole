@@ -192,7 +192,11 @@ size_t serialUsed = 0;
 bool serialOverflow = false;
 struct ProbeResult { bool active = false, ready = false; uint8_t rcode = 0; uint16_t answers = 0; size_t bytes = 0; } probeResult;
 
-void seed() { for (const char* d : kSeeds) blocks.add(d); }
+size_t seed() {
+  size_t missing = 0;
+  for (const char* d : kSeeds) if (blocks.add(d) == Blocklist::Result::Full) ++missing;
+  return missing;
+}
 void sendClient(IPAddress ip, uint16_t port, const uint8_t* data, size_t n) {
   if (probeResult.active && port == 0 && ip == WiFi.localIP() && n >= 12) {
     probeResult.ready = true;
@@ -486,7 +490,12 @@ void command(char* line) {
     Serial.println("RAM exceptions:");
     for (size_t i = 0; i < allows.count(); ++i) Serial.println(allows.at(i));
   } else if (!strcmp(line, "clear")) { blocks.clear(); Serial.println("OK cleared RAM blocklist"); }
-  else if (!strcmp(line, "defaults")) { seed(); applyBlocksToPending(); Serial.println("OK defaults added"); }
+  else if (!strcmp(line, "defaults")) {
+    size_t missing = seed();
+    applyBlocksToPending();
+    if (missing) Serial.printf("ERROR RAM blocklist full; %u defaults not added\n", unsigned(missing));
+    else Serial.println("OK defaults added");
+  }
   else if (!strncmp(line, "upstream ", 9)) {
     uint32_t next;
     if (!parseIpv4(line + 9, next) || !unicastIpv4(next) ||
