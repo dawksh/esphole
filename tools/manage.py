@@ -23,23 +23,27 @@ def open_port(port):
     device.dtr = False
     device.rts = False
     device.port = port
-    device.open()
-    # Some USB adapters reset on open despite inactive control lines. Wait for actual
-    # command processing; boot logs alone must never count as a successful command.
-    deadline = time.monotonic() + 12
-    next_status = 0
-    while time.monotonic() < deadline:
-        if time.monotonic() >= next_status:
-            device.write(b"status\n")
-            next_status = time.monotonic() + 1
-        line = device.readline().decode("utf-8", errors="replace").strip()
-        if line.startswith("wifi=") and " dns=" in line:
-            # Drain the second status line on flash-aware firmware.
-            while device.readline():
-                pass
-            return device
-    device.close()
-    raise RuntimeError("Board did not become ready over USB within 12 seconds")
+    try:
+        device.open()
+        # Some USB adapters reset on open despite inactive control lines. Wait for actual
+        # command processing; boot logs alone must never count as a successful command.
+        deadline = time.monotonic() + 12
+        next_status = 0
+        while time.monotonic() < deadline:
+            if time.monotonic() >= next_status:
+                device.write(b"status\n")
+                next_status = time.monotonic() + 1
+            line = device.readline().decode("utf-8", errors="replace").strip()
+            if line.startswith("wifi=") and " dns=" in line:
+                # Drain remaining status lines without getting trapped by continuous logs.
+                drain_end = min(deadline, time.monotonic() + 0.35)
+                while time.monotonic() < drain_end and device.readline():
+                    pass
+                return device
+        raise RuntimeError("Board did not become ready over USB within 12 seconds")
+    except BaseException:
+        device.close()
+        raise
 
 
 def exchange(device, command, duration=3):
