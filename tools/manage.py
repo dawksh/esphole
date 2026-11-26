@@ -2,6 +2,7 @@
 """USB provisioning and RAM blocklist management; credentials never go into argv/files."""
 import argparse
 import getpass
+import json
 import sys
 import time
 
@@ -46,7 +47,7 @@ def open_port(port):
         raise
 
 
-def exchange(device, command, duration=3):
+def exchange(device, command, duration=3, echo=True):
     if any(c in command for c in "\r\n\x00"):
         raise ValueError("Commands cannot contain newlines or NUL")
     encoded = command.encode("utf-8")
@@ -62,7 +63,8 @@ def exchange(device, command, duration=3):
         if raw:
             line = raw.decode("utf-8", errors="replace").strip()
             if line:
-                print(line)
+                if echo:
+                    print(line)
                 lines.append(line)
                 last_line = time.monotonic()
         elif last_line is not None and time.monotonic() - last_line > 0.35:
@@ -72,6 +74,19 @@ def exchange(device, command, duration=3):
     if any(line.startswith("ERROR") for line in lines):
         raise RuntimeError("Board rejected the command")
     return lines
+
+
+def status_snapshot(device):
+    fields = {}
+    for line in exchange(device, "status", echo=False):
+        if line.startswith(("wifi=", "flash_status=", "mac=")):
+            for token in line.split():
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    fields[key] = int(value) if value.isascii() and value.isdecimal() else value
+    if not all(key in fields for key in ("wifi", "ip", "dns")):
+        raise RuntimeError("Incomplete board status; expected wifi, ip and dns fields")
+    return fields
 
 
 def wifi_setup(device):
@@ -136,6 +151,8 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("wifi", help="Prompt for and save Wi-Fi credentials on the board")
     commands.add_parser("shell", help="Interactive USB command prompt")
+    status = commands.add_parser("status", help="Read a USB status snapshot (opening USB may reset some boards)")
+    status.add_argument("--json", action="store_true", help="Emit one JSON object with numeric counters")
     cmd = commands.add_parser("command", help="Send a firmware command")
     cmd.add_argument("text", nargs="+")
     load = commands.add_parser("load", help="Add a small domain/hosts file to the RAM blocklist")
@@ -144,6 +161,11 @@ def main():
     with open_port(find_port(args.port)) as device:
         if args.action == "wifi":
             wifi_setup(device)
+        elif args.action == "status":
+            if args.json:
+                print(json.dumps(status_snapshot(device)))
+            else:
+                exchange(device, "status")
         elif args.action == "command":
             exchange(device, " ".join(args.text), duration=6 if args.text[0] == "probe" else 3)
         elif args.action == "load":
