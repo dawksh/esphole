@@ -184,7 +184,7 @@ struct Pending {
   uint8_t query[271] = {}; // Maximum uncompressed question: 12 + 255 + 4.
 } pending[kPending];
 struct Counters { uint32_t queries = 0, blocked = 0, forwarded = 0, answered = 0,
-                 timeouts = 0, rejected = 0, busy = 0; } stats;
+                 timeouts = 0, rejected = 0, busy = 0, servfail = 0; } stats;
 bool listening = false;
 wl_status_t lastState = WL_IDLE_STATUS;
 char serialLine[384] = {};
@@ -198,6 +198,8 @@ size_t seed() {
   return missing;
 }
 void sendClient(IPAddress ip, uint16_t port, const uint8_t* data, size_t n) {
+  // Count reply attempts, including upstream failures and USB probes; UDP has no acknowledgement.
+  if (n >= 12 && (data[3] & 15) == 2) ++stats.servfail;
   if (probeResult.active && port == 0 && ip == WiFi.localIP() && n >= 12) {
     probeResult.ready = true;
     probeResult.rcode = data[3] & 15;
@@ -234,8 +236,8 @@ void status() {
     ESP.getFreeHeap(), unsigned(blocks.count()), unsigned(kMaxDomains), unsigned(blocks.bytes()), unsigned(kDomainBytes));
   unsigned active = 0;
   for (const auto& p : pending) active += p.active;
-  Serial.printf("%u queries=%u blocked=%u forwarded=%u answered=%u timeouts=%u rejected=%u busy=%u\n",
-    active, stats.queries, stats.blocked, stats.forwarded, stats.answered, stats.timeouts, stats.rejected, stats.busy);
+  Serial.printf("%u queries=%u blocked=%u forwarded=%u answered=%u timeouts=%u rejected=%u busy=%u servfail=%u\n",
+    active, stats.queries, stats.blocked, stats.forwarded, stats.answered, stats.timeouts, stats.rejected, stats.busy, stats.servfail);
   Serial.printf("flash_status=%s flash_enabled=%u flash_domains=%u flash_capacity=%u flash_bytes=%u flash_reads=%u cache_hits=%u allow_domains=%u\n",
     flashBlocks.stateName(), unsigned(flashEnabled), flashBlocks.count(), kMaxFlashDomains,
     flashBytes, flashBlocks.reads(), flashBlocks.cacheHits(), unsigned(allows.count()));

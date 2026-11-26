@@ -231,6 +231,49 @@ void testDefaultsCapacity() {
   assert(Serial.output.find("OK defaults added") != std::string::npos);
   assert(blocks.count() == kMaxDomains);
 }
+
+void testServfailCounter() {
+  resetFirmware();
+  ask("allowed.example", 1); queueAnswer(); handleUpstream();
+  runCommand("block blocked.example");
+  ask("blocked.example", 2);
+  runCommand("status");
+  assert(Serial.output.find("servfail=0") != std::string::npos);
+
+  ask("allowed.example", 3);
+  testMillis = kTimeoutMs;
+  expirePending();
+  assertReply(2, 3, 2);
+  Serial.output.clear(); runCommand("status");
+  assert(Serial.output.find("servfail=1") != std::string::npos);
+  assert(stats.timeouts == 1);
+
+  resetFirmware(); auto data = loadList(); data->failed = true;
+  ask("blocked.example", 4); // Fail closed before allocating an upstream slot.
+  Serial.output.clear(); runCommand("status");
+  assert(Serial.output.find("servfail=1") != std::string::npos);
+  assert(stats.timeouts == 0 && stats.busy == 0 && stats.forwarded == 0);
+
+  resetFirmware();
+  for (size_t i = 0; i <= kPending; ++i) ask("allowed.example", uint16_t(i));
+  assertReply(0, kPending, 2);
+  Serial.output.clear(); runCommand("status");
+  assert(Serial.output.find("servfail=1") != std::string::npos);
+  assert(stats.busy == 1);
+  cancelPending();
+  Serial.output.clear(); runCommand("status");
+  assert(Serial.output.find("servfail=" + std::to_string(kPending + 1)) != std::string::npos);
+  cancelPending(); // Cancelled clients must not be counted twice.
+  Serial.output.clear(); runCommand("status");
+  assert(Serial.output.find("servfail=" + std::to_string(kPending + 1)) != std::string::npos);
+
+  resetFirmware(); ask("allowed.example", 5); queueAnswer();
+  upstream.incoming.back().bytes[3] = 0x82; // Upstream SERVFAIL is a failed reply too.
+  handleUpstream();
+  Serial.output.clear(); runCommand("status");
+  assert(Serial.output.find("servfail=1") != std::string::npos);
+  assert(stats.answered == 1);
+}
 } // namespace
 
 int main() {
@@ -239,6 +282,7 @@ int main() {
   testUpstreamValidation();
   testSavedIpCompatibility();
   testDefaultsCapacity();
+  testServfailCounter();
 #ifndef ESP8266
   testNvsDiagnostics();
 #endif
