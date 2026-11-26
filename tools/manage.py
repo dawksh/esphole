@@ -107,13 +107,24 @@ def load_domains(device, path):
             elif len(parts) != 1:
                 raise ValueError(f"Line {number}: expected a domain or a hosts-file entry")
             for name in parts:
-                if name.lower().rstrip(".") not in ("localhost", "localhost.localdomain", "broadcasthost"):
-                    domains.add(name.lower().rstrip("."))
+                name = name.lower().rstrip(".")
+                if name in ("localhost", "localhost.localdomain", "broadcasthost"):
+                    continue
+                labels = name.split(".")
+                if not (0 < len(name) <= 253 and name.isascii() and
+                        all(0 < len(label) <= 63 and all(c.isalnum() or c in "-_" for c in label)
+                            for label in labels)):
+                    raise ValueError(f"Line {number}: invalid domain {name!r}; use ASCII/Punycode names")
+                domains.add(name)
     lines = exchange(device, "status")
     fields = dict(token.split("=", 1) for line in lines for token in line.split() if "=" in token)
     capacity = int(fields.get("max_domains", 512))
     if len(domains) > capacity:
         raise ValueError(f"File exceeds the board's {capacity}-domain RAM limit; select a smaller list")
+    required = sum(len(domain) + 1 for domain in domains)
+    byte_capacity = fields.get("max_domain_bytes")
+    if byte_capacity is not None and required > int(byte_capacity):
+        raise ValueError(f"File requires {required} bytes; exceeds the board's {byte_capacity}-byte RAM text limit; select a smaller list")
     for domain in sorted(domains):
         exchange(device, "block " + domain)
     exchange(device, "status")
