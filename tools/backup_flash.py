@@ -21,7 +21,7 @@ def main():
     if args.output.exists() or (partial.exists() and not args.resume):
         parser.error("Output already exists; choose a new path or use --resume for a partial backup")
     existing = partial.stat().st_size if partial.exists() else 0
-    if existing > args.size or existing % 65536:
+    if existing > args.size or (existing % 65536 and existing != args.size):
         parser.error("Partial backup is not aligned to a complete chunk")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     device = None
