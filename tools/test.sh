@@ -12,10 +12,9 @@ python3 -m py_compile tools/manage.py
 python3 -m unittest discover -s tests -p 'test_*.py'
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   -Ilib/sinkhole tests/test_flash_index.cpp -o build/test_flash_index
+python3 tests/test_flash_contract.py build/test_flash_index
 if [ -f data/blocklist.bin ] && [ -f build/blocklist-domains.txt ]; then
   ./build/test_flash_index data/blocklist.bin build/blocklist-domains.txt
-else
-  ./build/test_flash_index
 fi
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   -Ilib/sinkhole tests/test_network_config.cpp -o build/test_network_config

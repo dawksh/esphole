@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
 import urllib.request
 import zlib
 
@@ -125,6 +126,11 @@ def main():
     args = parser.parse_args()
     if args.aggressive and args.sources:
         parser.error("Choose either --aggressive or explicit source paths/URLs")
+    outputs = [args.output, args.domains_output, args.output.with_suffix(".json")]
+    aliases = any(left.exists() and right.exists() and left.samefile(right)
+                  for i, left in enumerate(outputs) for right in outputs[i + 1:])
+    if len({path.resolve() for path in outputs}) != len(outputs) or aliases:
+        parser.error("Blocklist, domain list and manifest must use different output paths")
     sources = args.sources or (AGGRESSIVE_SOURCES if args.aggressive else DEFAULT_SOURCES)
     domains, allowed, provenance = set(), set(), []
     # Any failed download aborts before the existing artifact is replaced.
@@ -156,4 +162,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"ERROR: {error}")
